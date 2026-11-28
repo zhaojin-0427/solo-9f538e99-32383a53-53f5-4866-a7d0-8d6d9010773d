@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ConfigIn(BaseModel):
@@ -91,6 +91,93 @@ class DepartureOut(BaseModel):
     bib: int
     confirmed_at_ms: int
     reason: str
+
+
+# ------------------------------- 颁奖台 -----------------------------------
+
+class AwardIn(BaseModel):
+    """单个奖项：优先顺序（1 最优先）、名额、有资格号码。"""
+
+    code: str = Field(..., min_length=1, max_length=64, description="奖项代码，唯一")
+    name: str = Field(..., min_length=1, description="奖项名称")
+    priority: int = Field(..., ge=1, description="优先顺序，1 为最高")
+    quota: int = Field(..., ge=1, description="该奖项名额（金牌数）")
+    eligible_bibs: List[int] = Field(
+        default_factory=list, description="有资格选手号码（可兼报多个奖项）"
+    )
+
+    @field_validator("eligible_bibs")
+    @classmethod
+    def _bibs_positive(cls, v: List[int]) -> List[int]:
+        if any(b <= 0 for b in v):
+            raise ValueError("选手号码必须为正整数")
+        return v
+
+
+class AwardsIn(BaseModel):
+    """一次设置颁奖台的全部奖项（最多 8 项，奖牌总数不超过 32）。"""
+
+    awards: List[AwardIn] = Field(..., min_length=1, max_length=8)
+
+
+class AwardOut(BaseModel):
+    code: str
+    name: str
+    priority: int
+    quota: int
+    eligible_bibs: List[int]
+
+
+class AwardsOut(BaseModel):
+    max_awards: int = 8
+    max_medals: int = 32
+    total_medals: int
+    count: int
+    awards: List[AwardOut]
+
+
+class PlannedSlot(BaseModel):
+    bib: int
+    finish_ms: int = Field(..., description="对阵完赛用时，名单比较依据")
+
+
+class AwardSlateItem(BaseModel):
+    code: str
+    name: str
+    priority: int
+    quota: int
+    issued: int = Field(..., description="该奖项已发奖牌数（占名额）")
+    planned_count: int = Field(..., description="本次待发数量")
+    planned_total: int = Field(..., description="已发 + 本次待发 = 计划发放数")
+    planned: List[PlannedSlot] = Field(
+        ..., description="本次待发名单，按可领顺序；已发奖牌占位，不重复列出"
+    )
+    rows_read: int = Field(..., description="本次为该奖项取回的未领奖完赛成绩条数")
+
+
+class AwardSlateOut(BaseModel):
+    """待发名单：先使全场可发奖牌数最多；同数时按奖项顺序逐项比较名单。"""
+
+    total_planned: int = Field(..., description="本名单可新发的奖牌总数")
+    as_of_ms: int = Field(..., description="成绩与已发记录对应的同一时点")
+    max_reads: int = Field(..., description="每项允许取回的未领奖完赛成绩条数上限")
+    max_reads_used: int = Field(..., description="各项实际取回条数的最大值")
+    awards: List[AwardSlateItem]
+    note: str = "成绩与已发记录取自同一时点；同总数时按奖项顺序逐项比较名单"
+
+
+class AwardIssueIn(BaseModel):
+    award_code: str = Field(..., min_length=1)
+    bib: int = Field(..., gt=0)
+
+
+class AwardIssueOut(BaseModel):
+    id: int
+    award_code: str
+    bib: int
+    finish_ms: int
+    issued_at_ms: int
+    replayed: bool = Field(False, description="true 表示该奖项+号码此前已发，返回原记录")
 
 
 class ErrorOut(BaseModel):

@@ -10,6 +10,11 @@ from fastapi.responses import JSONResponse
 from . import service
 from .db import init_db
 from .models import (
+    AwardIssueIn,
+    AwardIssueOut,
+    AwardSlateOut,
+    AwardsIn,
+    AwardsOut,
     ConfigIn,
     ConfigOut,
     CorrectIn,
@@ -119,3 +124,35 @@ def post_departure(payload: DepartureIn):
 def get_departures():
     """离场记录（更正撤榜也不删除）。"""
     return service.list_departures()
+
+
+# -------------------------------- 颁奖台 -----------------------------------
+
+@app.put("/api/awards", response_model=AwardsOut, tags=["awards"])
+def put_awards(payload: AwardsIn):
+    """一次设置奖项优先顺序、名额与各项有资格号码（最多 8 项，奖牌总数 <= 32）。"""
+    return service.set_awards([a.model_dump() for a in payload.awards])
+
+
+@app.get("/api/awards", response_model=AwardsOut, tags=["awards"])
+def get_awards():
+    """查看当前奖项设置。"""
+    return service.list_awards()
+
+
+@app.get("/api/awards/slate", response_model=AwardSlateOut, tags=["awards"])
+def get_award_slate():
+    """计算待发名单：先使全场可发奖牌数最多，同数时按奖项顺序逐项比较。"""
+    return service.award_slate()
+
+
+@app.post("/api/awards/issue", response_model=AwardIssueOut, tags=["awards"])
+def post_award_issue(payload: AwardIssueIn):
+    """按奖项+号码确认发放；以确认时的名单为准，幂等，失败不占名额。"""
+    return service.issue_medal(payload.award_code, payload.bib)
+
+
+@app.get("/api/awards/issues", response_model=list[AwardIssueOut], tags=["awards"])
+def get_award_issues():
+    """已发奖牌记录（重启后可查）。"""
+    return service.list_medal_issues()

@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .db import connect
+
+MAX_AWARDS = 8
+MAX_MEDALS = 32
 
 
 def now_ms() -> int:
@@ -184,6 +187,8 @@ class ApiError(Exception):
 def add_reading(bib: int, ts_ms: int) -> dict:
     conn = connect()
     try:
+        # 写事务开始即抢占写锁：与改时/发放并发时按某一先后顺序串行执行。
+        conn.execute("BEGIN IMMEDIATE")
         cfg = require_config(conn)
         if ts_ms < cfg["gun_at_ms"]:
             raise ApiError(422, f"过线时刻 {ts_ms} 早于发枪时刻 {cfg['gun_at_ms']}")
@@ -195,6 +200,11 @@ def add_reading(bib: int, ts_ms: int) -> dict:
         snapshot = _recompute_and_store(conn, bib)
         conn.commit()
         return _reading_result(reading_id, snapshot)
+    except sqlite3.OperationalError as exc:
+        conn.rollback()
+        if "locked" in str(exc).lower():
+            raise ApiError(503, "数据库忙，请重试")
+        raise
     except Exception:
         conn.rollback()
         raise
@@ -217,6 +227,8 @@ def correct_reading(
     """
     conn = connect()
     try:
+        # 写事务开始即抢占写锁：与发放在同一串行顺序下执行，结果符合某个先后次序。
+        conn.execute("BEGIN IMMEDIATE")
         cfg = require_config(conn)
         if new_ts_ms < cfg["gun_at_ms"]:
             raise ApiError(422, f"新时刻 {new_ts_ms} 早于发枪时刻 {cfg['gun_at_ms']}")
@@ -275,6 +287,11 @@ def correct_reading(
         )
         conn.commit()
         return _reading_result(target["id"], snapshot)
+    except sqlite3.OperationalError as exc:
+        conn.rollback()
+        if "locked" in str(exc).lower():
+            raise ApiError(503, "数据库忙，请重试")
+        raise
     except Exception:
         conn.rollback()
         raise
@@ -358,6 +375,7 @@ def get_bib_result(bib: int) -> dict:
 def confirm_departure(bib: int) -> dict:
     conn = connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cfg = require_config(conn)
         result = conn.execute(
             "SELECT status, laps FROM results WHERE bib = ?", (bib,)
@@ -406,6 +424,444 @@ def list_readings(bib: int) -> list:
         rows = conn.execute(
             "SELECT id, bib, ts_ms, created_at_ms FROM readings WHERE bib = ? ORDER BY ts_ms, id",
             (bib,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+
+# ---------------------------------------------------------------------------
+# 颁奖台：奖项设置、待发名单、确认发放
+# ---------------------------------------------------------------------------
+#
+# 规则对应：
+#   * 选手可符合多个奖项资格，但最多领一枚奖牌 —— 每名选手至多获一项奖。
+#   * 待发名单先使全场可发奖牌数最多；总数相同则按奖项顺序逐项比较名单，
+#     每项从第一位比起：用时短者优先、同用时号码小者优先，空位排最后。
+#     等价于在所有“发牌数最大”的分配中，取按奖项顺序字典序最小的名单。
+#   * 每项从未领奖完赛成绩中取回至多“全场未发奖牌数”条（重读也计数），
+#     返回各项实取条数；名额总和上限 32 使问题规模极小。
+#   * 成绩与已发记录在同一读事务（同一时点）内读取。
+#   * 确认发放以确认时重新计算的名单为准；失败不占名额、已发奖牌占位；
+#     同一奖项+号码重试返回原记录（持久化，重启后仍可查）。
+#   * 发放与改时均在 BEGIN IMMEDIATE 写事务内串行，结果等价于某个先后顺序。
+
+
+def _validate_award_defs(awards: Sequence[dict]) -> None:
+    if not awards:
+        raise ApiError(422, "至少需要设置 1 个奖项")
+    if len(awards) > MAX_AWARDS:
+        raise ApiError(422, f"最多设置 {MAX_AWARDS} 个奖项，收到 {len(awards)} 个")
+    codes: Set[str] = set()
+    priorities: Set[int] = set()
+    total = 0
+    for a in awards:
+        code = a["code"]
+        if not code or not code.strip():
+            raise ApiError(422, "奖项代码不能为空")
+        if code in codes:
+            raise ApiError(422, f"奖项代码重复：{code}")
+        codes.add(code)
+        if a["priority"] in priorities:
+            raise ApiError(422, f"奖项优先顺序重复：{a['priority']}")
+        priorities.add(a["priority"])
+        total += a["quota"]
+    if total > MAX_MEDALS:
+        raise ApiError(422, f"奖牌总数 {total} 超过上限 {MAX_MEDALS}")
+
+
+def set_awards(awards: Sequence[dict]) -> dict:
+    """整体设置奖项（按优先顺序）；已发奖牌保留。仍挂有已发奖牌的奖项不可删除。"""
+    _validate_award_defs(awards)
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing_codes = {
+            r["code"] for r in conn.execute("SELECT code FROM awards").fetchall()
+        }
+        new_codes = {a["code"] for a in awards}
+        removed = existing_codes - new_codes
+        if removed:
+            placeholders = ",".join("?" for _ in removed)
+            issued = conn.execute(
+                f"SELECT DISTINCT award_code FROM medal_issues "
+                f"WHERE award_code IN ({placeholders})",
+                tuple(removed),
+            ).fetchall()
+            if issued:
+                raise ApiError(
+                    409,
+                    "以下奖项已有发放记录，不能删除：" + ",".join(r[0] for r in issued),
+                )
+            conn.execute(
+                f"DELETE FROM awards WHERE code IN ({placeholders})",
+                tuple(removed),
+            )
+        for a in awards:
+            # 名额不得低于该奖项已发数（已发奖牌占名额，不能凭空缩水）。
+            already = conn.execute(
+                "SELECT COUNT(*) AS n FROM medal_issues WHERE award_code = ?",
+                (a["code"],),
+            ).fetchone()["n"]
+            if a["quota"] < already:
+                raise ApiError(
+                    409,
+                    f"奖项 {a['code']} 名额 {a['quota']} 小于已发奖牌数 {already}",
+                )
+            conn.execute(
+                "INSERT INTO awards (code, name, priority, quota) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(code) DO UPDATE SET name=excluded.name, "
+                "priority=excluded.priority, quota=excluded.quota",
+                (a["code"], a["name"], a["priority"], a["quota"]),
+            )
+        conn.execute("DELETE FROM award_eligibility")
+        for a in awards:
+            for bib in sorted(set(a["eligible_bibs"])):
+                conn.execute(
+                    "INSERT OR IGNORE INTO award_eligibility (award_code, bib) "
+                    "VALUES (?, ?)",
+                    (a["code"], bib),
+                )
+        conn.commit()
+        return list_awards(conn=conn)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def list_awards(conn: Optional[sqlite3.Connection] = None) -> dict:
+    own = conn is None
+    if own:
+        conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT code, name, priority, quota FROM awards ORDER BY priority"
+        ).fetchall()
+        items = []
+        for r in rows:
+            bibs = [
+                x[0]
+                for x in conn.execute(
+                    "SELECT bib FROM award_eligibility WHERE award_code = ? ORDER BY bib",
+                    (r["code"],),
+                ).fetchall()
+            ]
+            items.append(
+                {
+                    "code": r["code"],
+                    "name": r["name"],
+                    "priority": r["priority"],
+                    "quota": r["quota"],
+                    "eligible_bibs": bibs,
+                }
+            )
+        return {
+            "max_awards": MAX_AWARDS,
+            "max_medals": MAX_MEDALS,
+            "total_medals": sum(i["quota"] for i in items),
+            "count": len(items),
+            "awards": items,
+        }
+    finally:
+        if own:
+            conn.close()
+
+
+def _build_candidates(conn: sqlite3.Connection):
+    """按奖项分别从数据库取回待发候选，返回 (奖项, 每项候选, 每项实取条数, 上限)。
+
+    规则：每项从数据库取回的“未领奖完赛成绩”至多等于**全场未发奖牌数**；
+    重读也计数。故每项只做一次 ``... LIMIT k`` 的有界读取（k = 未发奖牌数），
+    再按本奖项资格过滤；已获任何奖牌的号码不作为候选。
+    """
+    awards = conn.execute(
+        "SELECT code, name, priority, quota FROM awards ORDER BY priority"
+    ).fetchall()
+    issued_by_award: Dict[str, Set[int]] = {a["code"]: set() for a in awards}
+    issued_bibs: Set[int] = set()
+    for r in conn.execute("SELECT award_code, bib FROM medal_issues ORDER BY id").fetchall():
+        issued_bibs.add(r["bib"])
+        if r["award_code"] in issued_by_award:
+            issued_by_award[r["award_code"]].add(r["bib"])
+
+    total_quota = sum(a["quota"] for a in awards)
+    issued_total = sum(len(s) for s in issued_by_award.values())
+    # 全场未发奖牌数：每项取回条数上限，也用于“重读也计数”的计量。
+    max_reads = max(0, total_quota - issued_total)
+    limit = max_reads
+
+    cand: List[List[Tuple[int, int]]] = []
+    rows_read: List[int] = []
+    for a in awards:
+        # 一次有界读取：只取本奖项有资格、且未领任何奖牌的完赛成绩，
+        # 按 (用时, 号码) 排序取前 limit 条；实取多少就报多少（重读也计数）。
+        fetched = conn.execute(
+            "SELECT r.bib, r.finish_ms FROM results r "
+            "JOIN award_eligibility e ON e.bib = r.bib AND e.award_code = ? "
+            "WHERE r.status = 'finished' AND r.finish_ms IS NOT NULL "
+            "AND r.bib NOT IN (SELECT bib FROM medal_issues) "
+            "ORDER BY r.finish_ms ASC, r.bib ASC LIMIT ?",
+            (a["code"], limit),
+        ).fetchall()
+        rows_read.append(len(fetched))
+        issued = issued_by_award[a["code"]]
+        cand.append(
+            [(r["finish_ms"], r["bib"]) for r in fetched if r["bib"] not in issued]
+        )
+    return awards, cand, rows_read, max_reads
+
+
+def _slate(
+    awards: Sequence[sqlite3.Row],
+    cand: Sequence[Sequence[Tuple[int, int]]],
+    issued_fill: Sequence[int],
+) -> List[List[Tuple[int, int]]]:
+    """最大发牌数下按奖项顺序字典序最优的名单。
+
+    把每个奖项拆成 ``cap[j]`` 个名额槽（按奖项顺序、再按槽位先后编号），
+    用“带锁定名额的二分图最大匹配”逐个名额判定：
+    对当前槽位，按候选顺序尝试每个尚未使用的号码；若把该号码锁给此槽后
+    仍能通过增广路达到全局最大匹配数，则采用（即该位取字典序最小）。
+    否则试下一号码，全都不行则此槽留空。
+    """
+    n = len(awards)
+    cap = [max(0, awards[j]["quota"] - issued_fill[j]) for j in range(n)]
+    slots: List[Tuple[int, int]] = []  # (奖项下标, 槽位序号)
+    for j in range(n):
+        for k in range(cap[j]):
+            slots.append((j, k))
+
+    # 每个槽位的候选选手（按名单比较序，去重）。
+    slot_cands: List[List[int]] = []
+    for j, _k in slots:
+        seen: Set[int] = set()
+        lst = []
+        for _finish, bib in cand[j]:
+            if bib not in seen:
+                seen.add(bib)
+                lst.append(bib)
+        slot_cands.append(lst)
+
+    chosen: Dict[int, int] = {}  # 槽位下标 -> 号码（已锁定）
+    used: Set[int] = set()
+
+    def max_matching_with_locks() -> int:
+        """当前锁定不变时，其余槽位最多还能匹配多少（含已锁定）。"""
+        # 右部：号码；左部：槽位。先放锁定，再对余下槽位按顺序增广。
+        match_bib: Dict[int, int] = {}  # 号码 -> 槽位
+        for si, bib in chosen.items():
+            match_bib[bib] = si
+
+        def augment(si: int, seen: Set[int]) -> bool:
+            for bib in slot_cands[si]:
+                if bib in seen:
+                    continue
+                seen.add(bib)
+                cur = match_bib.get(bib)
+                if cur is None:
+                    match_bib[bib] = si
+                    return True
+                if cur in chosen:
+                    continue  # 锁定槽位不可挪
+                if augment(cur, seen):
+                    match_bib[bib] = si
+                    return True
+            return False
+
+        for si in range(len(slots)):
+            if si in chosen:
+                continue
+            augment(si, set())
+        return len(match_bib)
+
+    best_total = max_matching_with_locks()
+
+    for si, (j, _k) in enumerate(slots):
+        if si in chosen:
+            continue
+        for bib in slot_cands[si]:
+            if bib in used:
+                continue
+            chosen[si] = bib
+            used.add(bib)
+            if max_matching_with_locks() >= best_total:
+                break  # 锁定该号码仍可达最大，采用（字典序最小）
+            del chosen[si]
+            used.discard(bib)
+        # 若所有号码都保不住最大总数，则此槽留空（不写入 chosen）。
+
+    # 组装：每个奖项的名单按槽位顺序取已锁定号码，保持候选顺序。
+    result: List[List[Tuple[int, int]]] = [[] for _ in range(n)]
+    slot_index = 0
+    finish_of = [
+        {bib: f for f, bib in cand[j]} for j in range(n)  # 按奖项分别映射
+    ]
+    for j in range(n):
+        for _k in range(cap[j]):
+            si = slot_index
+            slot_index += 1
+            if si in chosen:
+                bib = chosen[si]
+                result[j].append((finish_of[j][bib], bib))
+        result[j].sort(key=lambda x: (x[0], x[1]))
+    return result
+
+
+def _slate_payload(conn: sqlite3.Connection) -> dict:
+    """在调用方事务内计算待发名单（供查询与发放共用同一口径）。"""
+    awards, cand, rows_read, max_reads = _build_candidates(conn)
+    if not awards:
+        raise ApiError(409, "尚未设置奖项：请先在 /docs 调用 PUT /api/awards")
+    issued_fill = [
+        len(
+            conn.execute(
+                "SELECT 1 FROM medal_issues WHERE award_code = ?", (a["code"],)
+            ).fetchall()
+        )
+        for a in awards
+    ]
+    choice = _slate(awards, cand, issued_fill)
+
+    items = []
+    total_planned = 0
+    for idx, a in enumerate(awards):
+        planned = choice[idx]
+        total_planned += len(planned)
+        items.append(
+            {
+                "code": a["code"],
+                "name": a["name"],
+                "priority": a["priority"],
+                "quota": a["quota"],
+                "issued": issued_fill[idx],
+                "planned_count": len(planned),
+                "planned_total": issued_fill[idx] + len(planned),
+                "planned": [{"bib": bib, "finish_ms": f} for f, bib in planned],
+                "rows_read": rows_read[idx],
+            }
+        )
+    return {
+        "total_planned": total_planned,
+        "as_of_ms": now_ms(),
+        "max_reads": max_reads,
+        "max_reads_used": max(rows_read) if rows_read else 0,
+        "awards": items,
+    }
+
+
+def award_slate() -> dict:
+    """计算待发名单；成绩与已发记录在同一读事务（同一时点）内读取。"""
+    conn = connect()
+    try:
+        conn.execute("BEGIN")
+        payload = _slate_payload(conn)
+        conn.commit()
+        return payload
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def issue_medal(award_code: str, bib: int) -> dict:
+    """按“奖项 + 号码”确认发放，以确认时重新计算的名单为准。
+
+    - 同一奖项+号码已发：返回原记录（幂等，重启后仍可查）。
+    - 失败（不在名单/奖项已满/已有其他奖牌）不占名额，不写记录。
+    - 与改时或另一发放并发：BEGIN IMMEDIATE 串行，结果符合某个先后顺序。
+    """
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        awards = conn.execute(
+            "SELECT code FROM awards ORDER BY priority"
+        ).fetchall()
+        if not any(a["code"] == award_code for a in awards):
+            raise ApiError(404, f"奖项 {award_code} 不存在")
+
+        existing = conn.execute(
+            "SELECT id, award_code, bib, finish_ms, issued_at_ms FROM medal_issues "
+            "WHERE award_code = ? AND bib = ?",
+            (award_code, bib),
+        ).fetchone()
+        if existing is not None:
+            out = dict(existing)
+            out["replayed"] = True
+            conn.commit()
+            return out
+
+        other = conn.execute(
+            "SELECT award_code FROM medal_issues WHERE bib = ? LIMIT 1", (bib,)
+        ).fetchone()
+        if other is not None:
+            raise ApiError(409, f"号码 {bib} 已获 {other['award_code']} 奖牌，最多领一枚")
+
+        # 以确认时重新计算的名单为准；名单里的 finish_ms 即确认时的成绩。
+        payload = _slate_payload(conn)
+        item = next((x for x in payload["awards"] if x["code"] == award_code), None)
+        slot = next(
+            (p for p in (item["planned"] if item else []) if p["bib"] == bib), None
+        )
+        if slot is None:
+            if item is not None and item["issued"] >= item["quota"]:
+                raise ApiError(409, f"奖项 {award_code} 名额已满")
+            raise ApiError(409, f"号码 {bib} 不在奖项 {award_code} 的当前待发名单中")
+
+        finish_ms = slot["finish_ms"]
+        issued_at = now_ms()
+        cur = conn.execute(
+            "INSERT INTO medal_issues (award_code, bib, finish_ms, issued_at_ms) "
+            "VALUES (?, ?, ?, ?)",
+            (award_code, bib, finish_ms, issued_at),
+        )
+        issue_id = cur.lastrowid
+        conn.commit()
+        return {
+            "id": issue_id,
+            "award_code": award_code,
+            "bib": bib,
+            "finish_ms": finish_ms,
+            "issued_at_ms": issued_at,
+            "replayed": False,
+        }
+    except sqlite3.IntegrityError:
+        # 并发唯一约束兜底：已由另一事务写入则返回原记录。
+        conn.rollback()
+        return _fetch_issue(award_code, bib)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _fetch_issue(award_code: str, bib: int) -> dict:
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT id, award_code, bib, finish_ms, issued_at_ms FROM medal_issues "
+            "WHERE award_code = ? AND bib = ?",
+            (award_code, bib),
+        ).fetchone()
+        if row is None:
+            raise ApiError(409, "发放冲突，请重试")
+        out = dict(row)
+        out["replayed"] = True
+        return out
+    finally:
+        conn.close()
+
+
+def list_medal_issues() -> list:
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, award_code, bib, finish_ms, issued_at_ms "
+            "FROM medal_issues ORDER BY id"
         ).fetchall()
         return [dict(r) for r in rows]
     finally:

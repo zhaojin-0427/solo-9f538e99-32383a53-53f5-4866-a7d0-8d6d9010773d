@@ -96,6 +96,55 @@ def main(base: str) -> None:
     print("恢复后首位:", rank["items"][0])
     print("离场记录仍在:", [d for d in c.get("/api/departures").json() if d["bib"] == 101])
 
+    print("== 9. 颁奖台：设置奖项（A 优先、B 次之，均收 101/201/202） ==")
+    r = c.put(
+        "/api/awards",
+        json={
+            "awards": [
+                {"code": "A", "name": "总冠军", "priority": 1, "quota": 1,
+                 "eligible_bibs": [101, 201, 202]},
+                {"code": "B", "name": "冲刺奖", "priority": 2, "quota": 2,
+                 "eligible_bibs": [101, 201, 202]},
+            ]
+        },
+    )
+    r.raise_for_status()
+    print("奖项:", [(a["code"], a["quota"]) for a in r.json()["awards"]])
+
+    slate = c.get("/api/awards/slate").json()
+    print("总可发:", slate["total_planned"], "每项读取上限:", slate["max_reads"],
+          "实取最大:", slate["max_reads_used"])
+    planned = {it["code"]: [p["bib"] for p in it["planned"]] for it in slate["awards"]}
+    print("待发名单:", planned)
+    # 101 最快给 A；B 取 201、202（选手最多一枚，101 已占）。
+    assert planned["A"] == [101]
+    assert planned["B"] == [201, 202]
+    assert slate["max_reads_used"] <= slate["max_reads"]
+
+    print("== 10. 确认发放：A-101、B-201、B-202；重试幂等；跨项再领被拒 ==")
+    d = c.post("/api/awards/issue", json={"award_code": "A", "bib": 101}).json()
+    print("A-101:", d)
+    assert d["replayed"] is False and d["finish_ms"] == 50000
+    assert c.post("/api/awards/issue", json={"award_code": "A", "bib": 101}).json()["replayed"]
+    assert c.post("/api/awards/issue", json={"award_code": "B", "bib": 201}).status_code == 200
+    assert c.post("/api/awards/issue", json={"award_code": "B", "bib": 202}).status_code == 200
+    # 101 已有奖牌，不能到 B 再领。
+    print("跨项再领:", c.post("/api/awards/issue", json={"award_code": "B", "bib": 101}).status_code)
+    assert c.post("/api/awards/issue", json={"award_code": "B", "bib": 101}).status_code == 409
+    # 失败不占名额：给无资格号码发牌失败。
+    assert c.post("/api/awards/issue", json={"award_code": "A", "bib": 999}).status_code == 409
+
+    print("== 11. 改时后名单更新：把 202 改慢仍完赛 ==")
+    r = c.post(
+        "/api/readings/correct",
+        json={"bib": 202, "old_ts_ms": 51000, "new_ts_ms": 61000},
+    )
+    r.raise_for_status()
+    slate2 = c.get("/api/awards/slate").json()
+    print("已发:", [(it["code"], it["issued"], it["planned"]) for it in slate2["awards"]])
+    assert {it["code"]: it["issued"] for it in slate2["awards"]} == {"A": 1, "B": 2}
+    print("已发记录:", c.get("/api/awards/issues").json())
+
     print("\n全部冒烟断言通过。")
 
 
